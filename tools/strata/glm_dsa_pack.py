@@ -382,7 +382,8 @@ def pack(a, src: pathlib.Path, out: pathlib.Path) -> int:
             print("glm-dsa: layer %d: the router is missing or does not have %d rows" % (l, n_expert))
             return 1
         ts = [T[n] for n in names]
-        if any(len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
+        if any(len(t.shape) - (len(t.shape) == 4 and int(t.shape[3]) == 1) != 3 or int(t.shape[2]) != n_expert
+               for t in ts):   # (some converters pad every shape to four dimensions)
             print("glm-dsa: layer %d: the expert tensors are not [.., .., %d]" % (l, n_expert))
             return 1
         if ts[0].type_name != ts[1].type_name or ts[0].shape != ts[1].shape:
