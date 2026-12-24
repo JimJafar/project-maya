@@ -365,6 +365,17 @@ bool Glm5Model::fast_dsa_arena(std::string& err) {
     X.attn_out = (float*) at(glmdsa::kAttnOut);
     X.attn_out_q = at(glmdsa::kAttnOutQ);
     X.act = (float*) at(glmdsa::kAct);
+    if (g.looped() && l0_ <= g.loop_l0 && l1_ >= g.loop_l1)   // glm-loop: this part runs the loop
+        for (int i = 0; i < 2; ++i) {
+            const std::string n = "loop_gate_" + std::to_string(i);
+            const auto w = w_.find(n + ".weight"), b = w_.find(n + ".bias");
+            if (w == w_.end() || b == w_.end()) {
+                err = "glm-loop: " + n + " is not in the pack as F32";
+                return false;
+            }
+            X.loop_w[i] = w->second;
+            X.loop_b[i] = b->second;
+        }
     if (!glmdsa::mixer_setup(X, g, max_ctx_, err)) return false;   // B4.6: the attention mixer's state
     std::fprintf(stderr,
                  "glm-dsa fast: CUDA%d arena %.2f MB (score %lld positions); router ffn_gate_inp F32 on %d layers, BF16 "

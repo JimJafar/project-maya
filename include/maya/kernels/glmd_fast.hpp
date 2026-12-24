@@ -98,7 +98,41 @@ struct DsaPrep {
     uint16_t* kpe_host = nullptr;
     const int* kv_table = nullptr;
     int kv_page = 1;
+    // glm-loop (GLM-5.4): the second pass's latent and k_pe go to row row_base + p % row_ring (the rope angle stays
+    // p's); 0 = row p.  Not with KV streaming
+    int row_ring = 0;
+    int64_t row_base = 0;
 };
+/// The cache row DsaPrep writes position p to (identity caches).
+constexpr int64_t dsa_prep_row(int64_t p, int row_ring, int64_t row_base) {
+    return row_ring > 0 ? row_base + p % row_ring : p;
+}
+/// glm-loop: the second pass's cell list from the first one's.  out[0, top_k) = cells (-1 past *n_sel_dev),
+/// out[top_k, top_k + window) = the rows of positions p, p - 1, .. p - window + 1 in the pass's own ring (-1 before
+/// position 0).  A fixed top_k + window entries and grid, position and count read on the device (graph-replay safe).
+struct LoopCells {
+    const int* cells = nullptr;
+    int top_k = 0;
+    const int* n_sel_dev = nullptr;
+    const int* p_dev = nullptr;
+    int window = 0;
+    int row_ring = 0;              // >= window
+    int64_t row_base = 0;
+    int* out = nullptr;
+};
+bool loop_cells(const LoopCells& a, void* stream);
+/// glm-loop's damped update: R[i] = x0[i] + sigmoid(w . rms(x0) + b) (R[i] - x0[i]), n % 4 == 0.  rms with eps
+/// (llama.cpp and Transformers: the float32 epsilon).
+struct LoopDamp {
+    float* R = nullptr;
+    const float* x0 = nullptr;
+    const float* w = nullptr;
+    const float* b = nullptr;
+    int n = 0;
+    float eps = 1.1920929e-7f;
+    float* beta = nullptr;         // one float of scratch
+};
+bool loop_damp(const LoopDamp& a, void* stream);
 /// One launch (2 blocks, 3 on full layers).  Returns false (and counts a launch error) on a refused shape.
 bool dsa_prep(const DsaPrep& a, void* stream);
 

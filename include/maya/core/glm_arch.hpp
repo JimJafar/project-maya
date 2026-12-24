@@ -44,6 +44,10 @@ enum class GlmIdxKind : int {
 
 const char* glm_arch_name(GlmArch a);
 
+/// glm-loop: rows of the second pass's ring - the window, and room for the rows a verify window writes and may take
+/// back (the ring still holds the whole window of the position gone back to).
+constexpr int loop_ring_rows(int window) { return (window + 64 + 63) & ~63; }
+
 /// The fields and helpers glm-dsa adds to Glm5Geometry.  D is Glm5Geometry (CRTP), so the helpers read its fields
 /// without a second copy.  Every default leaves a Flash geometry exactly as Maya's reader builds it.
 template <class D> struct GlmArchExt {

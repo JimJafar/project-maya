@@ -148,6 +148,9 @@ PRESETS: dict[str, dict] = {
 # glm-loop (GLM-5.4): SMALL's layers with a looped region [6, 14) that starts at a full-indexer layer, no NextN block
 PRESETS["LOOP"] = dict(PRESETS["SMALL"], arch="glm-loop", n_layer=18, nextn=0, idx_on_shared=False, loop=(6, 14),
                        loop_window=4, idx_k_gain=1.0)
+# the same loop on PACK's quantized layers, for the fast path: [2, 10) holds two selections (full layers 2 and 6), and a
+# top_k below the test's length so that the second pass attends a real selection beside its window
+PRESETS["PACKLOOP"] = dict(PRESETS["PACK"], arch="glm-loop", n_layer=14, nextn=0, loop=(2, 10), loop_window=8, top_k=96)
 LARGE_PRESETS = ("BIG", "WIDE")
 KB_TYPES = ("Q8_0", "Q4_0", "Q5_0", "Q4_1", "Q5_1", "IQ4_NL", "F16", "BF16", "F32")
 

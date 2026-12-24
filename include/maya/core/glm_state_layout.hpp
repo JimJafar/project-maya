@@ -45,6 +45,8 @@ struct GlmStateLayout {
     GlmStateMode mode = GlmStateMode::SlowF32;
     int n_layers = 0, l0 = 0, l1 = 0, mtp_il = -1;
     int64_t max_ctx = 0;
+    int loop_l0 = 0, loop_l1 = 0, loop_ring = 0;   // glm-loop: layers [loop_l0, loop_l1) keep loop_ring more latent /
+                                // k_pe rows after lat_rows, the second pass's own (row lat_rows + p % loop_ring)
     int64_t lat_rows = 0;       // L1-6: latent / k_pe rows a DSA layer holds (KV streaming: the VRAM slots; else max_ctx)
     int ik_ring = 0;            // positions of the indexer key / gate rings (glm-dsa: max_ctx, no ring)
     int64_t max_pools = 0;      // pooled-key rows (Flash ctx / kpool; glm-dsa 0)
@@ -76,6 +78,10 @@ struct GlmStateLayout {
     bool has_kpe(int il) const { return holds(il) && dsa_kpe[(size_t) il] != kNone && kpe_pp > 0; }
     bool has_index_cache(int il) const; // keeps indexer keys (Flash: every DSA layer; glm-dsa: full layers + NextN)
     bool pooled() const { return !glm_dsa(); }
+    /// The latent / k_pe rows layer il holds in the arena.
+    int64_t rows_of(int il) const {
+        return (lat_rows > 0 ? lat_rows : max_ctx) + (il >= loop_l0 && il < loop_l1 ? loop_ring : 0);
+    }
 
     /// One KDA layer's snapshot run in floats (state + conv history, contiguous).
     int64_t kda_run() const { return kda_s_floats + kda_conv_floats; }

@@ -41,6 +41,16 @@ if(MAYA_BUILD_TESTS)
     add_test(NAME glmd_layer_parity COMMAND glmd_layer_parity)
     set_tests_properties(glmd_layer_parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # glm-loop (GLM-5.4): the fast path's two passes vs the reference path on PACKLOOP, past a wrap of the second
+    # pass's ring
+    add_executable(glm_loop_parity tests/glm_dsa/glm_loop_parity.cpp)
+    target_include_directories(glm_loop_parity PRIVATE ${_maya_gpu_include_directories})
+    target_link_libraries(glm_loop_parity PRIVATE ${_maya_gpu_glm_libs} ${_maya_gpu_runtime_target})
+    target_compile_definitions(glm_loop_parity PRIVATE MAYA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    add_test(NAME glm_loop_parity COMMAND glm_loop_parity)
+    set_tests_properties(glm_loop_parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
 
   # B6.4: the pack fast test makes its own synthetic pack (tools/glm_dsa_synth_gguf.py + tools/iq_pack.py) and
@@ -51,7 +61,7 @@ if(MAYA_BUILD_TESTS)
   endif()
   # B3.6 / B4.7 / B6.4: the end-to-end tests make their fixtures with the repository's Python CLIs
   # (tests/glm_dsa/glm_dsa_fixtures.hpp), which need gguf-py
-  foreach(_t glm_dsa_model_test glm_dsa_pack_fast_test glmd_layer_parity)
+  foreach(_t glm_dsa_model_test glm_dsa_pack_fast_test glmd_layer_parity glm_loop_parity)
     if(TEST ${_t} AND DEFINED MAYA_GGML_DIR AND EXISTS "${MAYA_GGML_DIR}/gguf-py")
       set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT "PYTHONPATH=${MAYA_GGML_DIR}/gguf-py")
     endif()

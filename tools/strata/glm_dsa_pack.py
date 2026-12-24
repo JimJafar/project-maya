@@ -43,6 +43,7 @@ import iq_pack  # noqa: E402
 
 ARCH = "glm-dsa"
 PREFIX = "glm-dsa."
+ARCHS = ("glm-dsa", "glm-loop")   # glm-loop (GLM-5.4): GLM-5.3's layers and keys, plus the loop's gates and keys
 
 # ggml type ids the engine's device GEMV reads natively (glm_fast.cu mv_type_ok): F32, BF16, Q8_0, Q2_K..Q6_K,
 # IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M
@@ -68,7 +69,8 @@ GLMDSA_F32 = (
     "indexer.k_norm.weight", "indexer.k_norm.bias",
     "nextn.enorm.weight", "nextn.hnorm.weight", "nextn.shared_head_norm.weight",
 )
-GLMDSA_F32_GLOBAL = ("output_norm.weight",)
+GLMDSA_F32_GLOBAL = ("output_norm.weight",
+                     "loop_gate_0.weight", "loop_gate_0.bias", "loop_gate_1.weight", "loop_gate_1.bias")   # glm-loop
 # the ONLY non-routed tensors served quantized (when `mv` has their type); F32/BF16 copies go to dense.bin as
 # stored, the upcast types to BF16
 GLMDSA_NATIVE_OK = (
@@ -189,18 +191,18 @@ def convert_bytes(raw: np.ndarray, type_name: str, target: str) -> bytes:
     return values.astype("<f4").tobytes()
 
 
-def indexer_full(md: dict, trunk: int) -> tuple[list[bool], str]:
+def indexer_full(md: dict, trunk: int, prefix: str = PREFIX) -> tuple[list[bool], str]:
     """The trunk layers' indexer kinds (True = full) and where they came from: attention.indexer.types when present
     (llama.cpp get_key_or_arr), else llama.cpp's BC rule: n_ctx_train >= 1048576 means the GLM-5.2 pattern."""
-    types = md.get(PREFIX + "attention.indexer.types")
+    types = md.get(prefix + "attention.indexer.types")
     if types is not None:
         if isinstance(types, (list, tuple)):
             if len(types) < trunk:
                 raise ValueError("%sattention.indexer.types has %d entries for %d trunk layers"
-                                 % (PREFIX, len(types), trunk))
+                                 % (prefix, len(types), trunk))
             return [bool(x) for x in types[:trunk]], "attention.indexer.types"
         return [bool(types)] * trunk, "attention.indexer.types (scalar)"
-    ctx = int(md.get(PREFIX + "context_length", 0) or 0)
+    ctx = int(md.get(prefix + "context_length", 0) or 0)
     if ctx >= 1048576:
         return [il in GLM_5_2_FULL for il in range(trunk)], "GLM-5.2 default (no indexer.types key, context %d)" % ctx
     return [True] * trunk, "all full (no indexer.types key, context %d < 1048576)" % ctx
@@ -220,22 +222,24 @@ def pack(a, src: pathlib.Path, out: pathlib.Path) -> int:
         return 1
     g = G.GGUFFile(src)
     md = g.metadata
-    bc = md.get(PREFIX + "block_count")
+    arch = str(md.get("general.architecture", ARCH))
+    prefix = arch + "."
+    bc = md.get(prefix + "block_count")
     if bc is None:
-        print("glm-dsa: %sblock_count is missing; cannot tell the trunk from the NextN block" % PREFIX)
+        print("glm-dsa: %sblock_count is missing; cannot tell the trunk from the NextN block" % prefix)
         return 1
     block_count = int(bc)
-    nextn = int(md.get(PREFIX + "nextn_predict_layers", 0) or 0)
+    nextn = int(md.get(prefix + "nextn_predict_layers", 0) or 0)
     trunk = block_count - nextn
     if trunk < 1 or nextn not in (0, 1):
         print("glm-dsa: block_count %d with nextn_predict_layers %d: one NextN block at most, and a trunk"
               % (block_count, nextn))
         return 1
-    if PREFIX + "leading_dense_block_count" not in md or PREFIX + "expert_count" not in md:
-        print("glm-dsa: %sleading_dense_block_count and %sexpert_count are required" % (PREFIX, PREFIX))
+    if prefix + "leading_dense_block_count" not in md or prefix + "expert_count" not in md:
+        print("glm-dsa: %sleading_dense_block_count and %sexpert_count are required" % (prefix, prefix))
         return 1
-    lead = int(md[PREFIX + "leading_dense_block_count"])
-    n_expert = int(md[PREFIX + "expert_count"])
+    lead = int(md[prefix + "leading_dense_block_count"])
+    n_expert = int(md[prefix + "expert_count"])
     mtp = trunk if nextn else None
     print("glm-dsa: block_count %d, nextn %d -> trunk layers 0..%d, dense 0..%d, MoE %d..%d%s"
           % (block_count, nextn, trunk - 1, lead - 1, lead, trunk - 1,
@@ -244,10 +248,21 @@ def pack(a, src: pathlib.Path, out: pathlib.Path) -> int:
         print("warning: glm-dsa: no NextN/MTP block (nextn_predict_layers 0): no speculative decode "
               "(MAYA_GLM_MTP_GGUF can supply another file's draft block)")
     try:
-        full, how = indexer_full(md, trunk)
+        full, how = indexer_full(md, trunk, prefix)
     except ValueError as e:
         print("glm-dsa: %s" % e)
         return 1
+    if arch == "glm-loop":
+        loop = [int(md.get(prefix + k, 0) or 0) for k in ("loop.start", "loop.end", "loop.count")]
+        gates = ["loop_gate_%d.%s" % (i, w) for i in (0, 1) for w in ("weight", "bias")]
+        if not 0 <= loop[0] < loop[1] <= trunk or loop[2] != 2:
+            print("glm-loop: loop.start / end / count %s: two passes inside the trunk are served" % loop)
+            return 1
+        missing = [n for n in gates if n not in iq_pack.Model(src).where]
+        if missing:
+            print("glm-loop: missing %s" % ", ".join(missing))
+            return 1
+        print("glm-loop: layers %d..%d run twice" % (loop[0], loop[1] - 1))
     print("glm-dsa: indexer full layers (%s): %s" % (how, ",".join(str(i) for i, f in enumerate(full) if f)))
 
     model = iq_pack.Model(src)
@@ -326,7 +341,7 @@ def pack(a, src: pathlib.Path, out: pathlib.Path) -> int:
                    ",".join(str(i) for i, f in enumerate(full) if f)))
     added = sum(c["bytes_added"] for c in converted)
     (out / "compat-bf16.json").write_text(json.dumps({
-        "source": str(src), "arch": ARCH, "rounding": "nearest-even",
+        "source": str(src), "arch": arch, "rounding": "nearest-even",
         "note": "dequantized (not requantized) non-routed tensors; routed experts are unchanged",
         "tensors": converted,
         "bytes": sum(c["bytes"] for c in converted), "bytes_added": added,

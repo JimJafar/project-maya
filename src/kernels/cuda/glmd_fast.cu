@@ -77,6 +77,8 @@ __device__ __forceinline__ void q8_1_store_warp(float v, Q81* dst, int lane) {
         dst->s = __half_as_ushort(__float2half(fmaxf(-65504.0f, fminf(65504.0f, sum))));
     }
 }
+// glmd::dsa_prep_row on the device (host constexpr there)
+__device__ __forceinline__ int64_t prep_row(int64_t p, int ring, int64_t base) { return ring > 0 ? base + p % ring : p; }
 // the INT8 latent record size on the device (glmd::lat8_rec_bytes is host constexpr)
 __device__ __forceinline__ int lat8_rec(int kv_lora) { return kv_lora + kv_lora / 16; }
 __device__ __forceinline__ float h2f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
@@ -141,7 +143,7 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT 
         const float ss = block_sum(v * v, sred);
         const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
         // L1-6 KV streaming: the host copy's row p always, the slot row only while its block is resident
-        size_t rs = (size_t) p;
+        size_t rs = (size_t) prep_row(p, a.row_ring, a.row_base);
         bool to_slot = true;
         if (a.lat_host != nullptr) {
             const int sl = a.kv_table[p / a.kv_page];
@@ -369,6 +371,55 @@ __global__ void mla2_combine_kernel(const float* __restrict__ part, int n_chunks
 }  // namespace
 
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed); }
+
+namespace {
+__global__ void loop_cells_kernel(const LoopCells a) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < a.top_k) {
+        a.out[i] = i < *a.n_sel_dev ? a.cells[i] : -1;
+    } else if (i < a.top_k + a.window) {
+        const int q = *a.p_dev - (i - a.top_k);
+        a.out[i] = q >= 0 ? (int) prep_row(q, a.row_ring, a.row_base) : -1;
+    }
+}
+// beta = sigmoid(w . x0 / rms(x0) + b): one block
+__global__ void loop_beta_kernel(const LoopDamp a) {
+    __shared__ float sred[32];
+    float ss = 0.0f, wx = 0.0f;
+    for (int i = threadIdx.x; i < a.n; i += blockDim.x) {
+        ss += a.x0[i] * a.x0[i];
+        wx += a.w[i] * a.x0[i];
+    }
+    ss = block_sum(ss, sred);
+    __syncthreads();
+    wx = block_sum(wx, sred);
+    if (threadIdx.x == 0) *a.beta = 1.0f / (1.0f + expf(-(wx * rsqrtf(ss / (float) a.n + a.eps) + *a.b)));
+}
+__global__ void loop_damp_kernel(const LoopDamp a) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < a.n) a.R[i] = a.x0[i] + *a.beta * (a.R[i] - a.x0[i]);
+}
+}  // namespace
+
+bool loop_cells(const LoopCells& a, void* stream) {
+    if (!a.cells || !a.n_sel_dev || !a.p_dev || !a.out || a.top_k <= 0 || a.window <= 0 || a.row_ring < a.window ||
+        a.row_base + a.row_ring > INT32_MAX) {
+        refuse("loop_cells");
+        return false;
+    }
+    loop_cells_kernel<<<(a.top_k + a.window + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a);
+    return launch_check("loop_cells");
+}
+
+bool loop_damp(const LoopDamp& a, void* stream) {
+    if (!a.R || !a.x0 || !a.w || !a.b || !a.beta || a.n <= 0) {
+        refuse("loop_damp");
+        return false;
+    }
+    loop_beta_kernel<<<1, 512, 0, (cudaStream_t) stream>>>(a);
+    loop_damp_kernel<<<(a.n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a);
+    return launch_check("loop_damp");
+}
 
 bool dsa_prep(const DsaPrep& a, void* stream) {
     const bool full = a.ik_raw != nullptr;

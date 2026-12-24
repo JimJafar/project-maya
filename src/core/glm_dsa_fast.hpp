@@ -90,6 +90,11 @@ struct GlmDsaFast {
     int n_sel_last = 0;            // the cells the last full layer's attention read (host record, B4.6)
     int sel_layer = -1;            // ... which layer made that selection, at which position
     int64_t sel_pos = -1;
+    // glm-loop: which visit of a looped layer runs (0: not looped, 1 / 2), set by fast_layers_plain, and the loop's
+    // gates on the part that holds it
+    int loop_pass = 0;
+    const float *loop_w[2] = {nullptr, nullptr}, *loop_b[2] = {nullptr, nullptr};
+    float *loop_x0 = nullptr, *loop_beta = nullptr;   // the state entering a pass, the gate's factor
     GlmDsaFast() = default;
     GlmDsaFast(const GlmDsaFast&) = delete;
     GlmDsaFast& operator=(const GlmDsaFast&) = delete;

@@ -139,6 +139,16 @@ struct MixerLayer {
     int w_type = glmd::kWTypeBF16;    // B10.7: Mla2 / FusedMla w_type of both
 };
 
+/// glm-loop (GLM-5.4): the second pass of a looped layer.  No indexer: the attention reads the first pass's latents at
+/// the first pass's selection and the pass's own latents in the window, one cell list glmd::loop_cells made when the
+/// first pass selected.  The pass's latent and k_pe go to its ring after the layer's rows.
+struct LoopPass {
+    const int* cells = nullptr;     // n_cells entries, -1 = padding
+    int n_cells = 0;
+    int row_ring = 0;
+    int64_t row_base = 0;
+};
+
 /// The selection the shared layers reuse: which full layer made it, at which position, and its host-side count.
 struct SelState {
     int layer = -1;
@@ -165,12 +175,14 @@ inline int sel_count(int64_t p, int top_k, bool dense) {
 /// The selection is recorded in / checked against st.  false + err on any refusal.
 template <class Ops>
 bool mixer_layer(Ops& o, const MixerDims& d, const MixerBufs& b, const MixerCache& c, const MixerLayer& w, int il,
-                 int64_t p, bool dense, SelState& st, std::string& err) {
+                 int64_t p, bool dense, SelState& st, std::string& err, const LoopPass* loop2 = nullptr) {
     const auto fail = [&](const char* what) {
         err = "glm-dsa mixer: layer " + std::to_string(il) + " at position " + std::to_string(p) + ": " + what;
         return false;
     };
     if (p < 0 || p >= d.max_ctx) return fail("position outside the context");
+    if (loop2 != nullptr && (w.full || dense || c.kv_resolve != nullptr))
+        return fail("a second loop pass with an indexer, the dense switch or KV streaming");
     const int E = d.n_embd, QH = d.qk_head();
     // 1. the input projections
     {
@@ -204,6 +216,10 @@ bool mixer_layer(Ops& o, const MixerDims& d, const MixerBufs& b, const MixerCach
         a.kv_page = c.kv_page;
         a.qk_rope = d.qk_rope;
         a.inv_freq = b.inv_freq;
+        if (loop2 != nullptr) {
+            a.row_ring = loop2->row_ring;
+            a.row_base = loop2->row_base;
+        }
         if (w.full) {
             if (c.ik == nullptr) return fail("a full layer without an index-key cache");
             a.ik_raw = b.ik_raw;
@@ -278,7 +294,7 @@ bool mixer_layer(Ops& o, const MixerDims& d, const MixerBufs& b, const MixerCach
         st.pos = p;
         st.dense = dense;
         st.n_sel_last = sel_count(p, d.top_k, dense);
-    } else if (st.layer != w.idx_src || st.pos != p || st.dense != dense) {
+    } else if (loop2 == nullptr && (st.layer != w.idx_src || st.pos != p || st.dense != dense)) {
         return fail(("a shared layer whose selection (layer " + std::to_string(w.idx_src) +
                      ") was not made at this position on this stream")
                         .c_str());
@@ -296,6 +312,9 @@ bool mixer_layer(Ops& o, const MixerDims& d, const MixerBufs& b, const MixerCach
         if (dense) {
             m.cells = b.cells_dense;
             m.n_sel = (int) (p + 1);      // host count: the dense diagnostic is not graph-replay safe
+        } else if (loop2 != nullptr) {
+            m.cells = loop2->cells;       // a fixed count, padded: graph-replay safe
+            m.n_sel = loop2->n_cells;
         } else {
             m.cells = b.cells;
             m.n_sel = d.top_k;            // capacity; the device count says how many are live

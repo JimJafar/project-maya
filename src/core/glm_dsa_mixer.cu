@@ -74,6 +74,8 @@ struct GlmDsaFast::Mixer {
     float* idx_inv_freq = nullptr;
     int* cells_dense = nullptr;
     int* slot_cells = nullptr;     // L1-6 KV streaming: a selection in slot rows (top_k)
+    int* loop_sel = nullptr;       // glm-loop: per looped layer the second pass's cell list (full layers' are used)
+    int loop_l0 = 0, loop_l1 = 0, loop_window = 0;
     void* work = nullptr;
     size_t work_bytes = 0;
     void* topk_work = nullptr;     // glmd::topk_mb's (zeroed once; the kernel leaves it zeroed)
@@ -257,11 +259,26 @@ bool mixer_setup(GlmDsaFast& X, const Glm5Geometry& g, int64_t max_ctx, std::str
     const size_t b_inv = up256((size_t) std::max(1, d.qk_rope / 2) * 4), b_idx = up256((size_t) std::max(1, d.idx_rope / 2) * 4);
     const size_t b_pos = up256((kPosRing + 1) * sizeof(glmd::DevPos));
     M->work_bytes = mixer_work_bytes(d, M->dense);
+    const bool loop = g.looped() && g.loop_l0 < (int) X.L.size() && X.L[(size_t) g.loop_l0].bound;
+    if (loop) {
+        if (M->dense) {
+            err = "glm-loop: MAYA_GLM_DSA_DENSE is not served";
+            return false;
+        }
+        M->loop_l0 = g.loop_l0;
+        M->loop_l1 = g.loop_l1;
+        M->loop_window = g.loop_window;
+        MixerDims d2 = d;   // the second pass attends the selection and its window
+        d2.top_k += g.loop_window;
+        M->work_bytes = std::max(M->work_bytes, mixer_work_bytes(d2, false));
+    }
+    const size_t b_loop = loop ? up256((size_t) (g.loop_l1 - g.loop_l0) * (d.top_k + g.loop_window) * sizeof(int)) +
+                                     up256((size_t) d.n_embd * 4) + 256 : 0;
     const size_t b_work = up256(M->work_bytes);
     const size_t b_topk = d.pol.topk_mb != glmd::kSwitchOff ? up256(glmd::topk_mb_work_bytes(1)) : 0;
     const size_t b_iota = M->dense ? up256((size_t) max_ctx * sizeof(int)) : 0;
     const size_t b_slot = up256((size_t) std::max(1, d.top_k) * sizeof(int));   // L1-6
-    const size_t total = b_inv + b_idx + b_pos + b_work + b_topk + b_iota + b_slot;
+    const size_t total = b_inv + b_idx + b_pos + b_work + b_topk + b_iota + b_slot + b_loop;
     cudaSetDevice(X.dev);
     if (cudaMalloc(&M->mem, total) != cudaSuccess) {
         cudaGetLastError();
@@ -284,6 +301,14 @@ bool mixer_setup(GlmDsaFast& X, const Glm5Geometry& g, int64_t max_ctx, std::str
     M->cells_dense = M->dense ? (int*) at : nullptr;
     at += b_iota;
     M->slot_cells = (int*) at;
+    at += b_slot;
+    if (loop) {
+        M->loop_sel = (int*) at;
+        at += up256((size_t) (g.loop_l1 - g.loop_l0) * (d.top_k + g.loop_window) * sizeof(int));
+        X.loop_x0 = (float*) at;
+        at += up256((size_t) d.n_embd * 4);
+        X.loop_beta = (float*) at;
+    }
     cudaMemset(M->mem, 0, total);   // (topk_mb's work starts zeroed: topk_mb_init's contract)
     std::vector<float> inv((size_t) std::max(d.qk_rope, d.idx_rope) / 2 + 1);
     glmd::rope_inv_freq(inv.data(), d.qk_rope, g.rope_theta);
@@ -525,14 +550,47 @@ bool Glm5Model::fast_dsa_glm(int il, int64_t p, std::string& err) {
     ops.pol = d.pol;
     ops.p = p;
     ops.topk_work = M.topk_work;
-    if (!glmdsa::mixer_layer(ops, d, b, c, w, il, p, M.dense, M.st, err)) return false;
+    // glm-loop: the first pass leaves the second one its cell list; the second has no indexer of its own
+    glmdsa::LoopPass lp;
+    const int n_cells = d.top_k + M.loop_window;
+    const int64_t ring_base = lay_.lat_rows;
+    if (X.loop_pass == 2) {
+        const int src = W.full ? il : W.idx_src;
+        if (M.loop_sel == nullptr || src < M.loop_l0 || lay_.loop_ring <= 0) {
+            err = "glm-loop: layer " + std::to_string(il) + " has no first-pass selection inside the loop";
+            return false;
+        }
+        lp.cells = M.loop_sel + (size_t) (src - M.loop_l0) * n_cells;
+        lp.n_cells = n_cells;
+        lp.row_ring = lay_.loop_ring;
+        lp.row_base = ring_base;
+        w.full = false;
+        c.ik = nullptr;
+    }
+    if (!glmdsa::mixer_layer(ops, d, b, c, w, il, p, M.dense, M.st, err, X.loop_pass == 2 ? &lp : nullptr))
+        return false;
+    if (X.loop_pass == 1 && W.full) {
+        glmd::LoopCells a;
+        a.cells = X.cells;
+        a.top_k = d.top_k;
+        a.n_sel_dev = b.n_sel_dev;
+        a.p_dev = b.p_dev;
+        a.window = M.loop_window;
+        a.row_ring = lay_.loop_ring;
+        a.row_base = ring_base;
+        a.out = M.loop_sel + (size_t) (il - M.loop_l0) * n_cells;
+        if (!glmd::loop_cells(a, s)) {
+            err = "glm-loop: the second pass's cell list";
+            return false;
+        }
+    }
     X.n_sel_last = M.st.n_sel_last;
     X.sel_layer = M.st.layer;
     X.sel_pos = M.st.pos;
     if (F->prof_on) F->mark("dsa_glm");
     static const bool dumps = getenv("GLM_CB_DIR") != nullptr;
     if (dumps && !M.graph_live) {
-        const std::string L = std::to_string(il);
+        const std::string L = (X.loop_pass == 2 ? "pass2-" : "") + std::to_string(il);
         mixer_dump(s, "qr-" + L, X.qr, g_.q_lora);
         mixer_dump(s, "q-" + L, X.q, (int64_t) g_.n_head * g_.qk_head());
         if (W.full && !M.dense) mixer_dump(s, "top_k-" + L, X.cells, M.st.n_sel_last, 4, g_.idx_top_k);

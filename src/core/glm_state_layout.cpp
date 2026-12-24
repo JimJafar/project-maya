@@ -46,7 +46,8 @@ uint64_t GlmStateLayout::bytes_per_layer(int il) const {
     if (kind.empty()) return 0;
     const uint8_t k = kind[(size_t) il];
     if (k == kKda) return (uint64_t) kda_run() * 4u;
-    int64_t f = lat_pp * max_ctx + kpe_pp * max_ctx;
+    const int64_t rows = max_ctx + (il >= loop_l0 && il < loop_l1 ? loop_ring : 0);
+    int64_t f = (lat_pp + kpe_pp) * rows;
     if (glm_dsa()) {
         if (k == kDsaFull) f += ik_pp * max_ctx;
     } else {
@@ -142,6 +143,15 @@ bool glm_state_carve(const Glm5Geometry& g, int l0, int l1, int mtp_il, int64_t 
             return false;
         }
         L.ik_ring = (int) max_ctx;   // no ring: cell s holds position s
+        if (g.looped() && mode != GlmStateMode::SlowF32) {   // (the reference path keeps its own second-pass rows)
+            if (lat_rows != max_ctx) {
+                err = "glm state layout: glm-loop does not take KV streaming (--kv-resident)";
+                return false;
+            }
+            L.loop_l0 = g.loop_l0;
+            L.loop_l1 = g.loop_l1;
+            L.loop_ring = loop_ring_rows(g.loop_window);
+        }
         L.max_pools = 0;
         L.kpe_pp = mode == GlmStateMode::SlowF32 ? 0 : g.qk_rope / 2;   // FP16; inline in the F32 reference row
     } else {
@@ -194,11 +204,11 @@ bool glm_state_carve(const Glm5Geometry& g, int l0, int l1, int mtp_il, int64_t 
         L.carried[i] = 1;
         L.dsa_lat[i] = floats;
         if (floats % 4 != 0) aligned = false;   // 16 B: the INT8 record's and the FP16 rows' vector loads
-        floats += L.lat_pp * lat_rows;
+        floats += L.lat_pp * L.rows_of(il);
         if (dsa) {
             if (L.kpe_pp > 0) {
                 L.dsa_kpe[i] = floats;
-                floats += L.kpe_pp * lat_rows;
+                floats += L.kpe_pp * L.rows_of(il);
             }
             if (L.kind[i] == GlmStateLayout::kDsaFull) {
                 if (floats % 4 != 0) aligned = false;

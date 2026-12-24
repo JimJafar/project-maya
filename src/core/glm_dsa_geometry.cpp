@@ -424,11 +424,6 @@ bool glm_forward_available(const Glm5Geometry& g, std::string& err) {
     // glm-dsa B4.6 integration: both glm-dsa forwards exist - the F32 reference (MAYA_GLM_SLOW, B3.5,
     // src/core/glm_dsa_ref.cu) and the fast decode path (fast_layers_plain + the glm-dsa mixer, src/core/glm_dsa_mixer.cu).
     // A geometry the decode kernels cannot serve is refused by glmdsa::mixer_setup with the reason.
-    // glm-loop runs on the reference path only so far: the fast path would run the looped layers once.
-    if (g.looped() && std::getenv("MAYA_GLM_SLOW") == nullptr) {
-        err = "glm-loop: only the reference path runs this model so far (MAYA_GLM_SLOW=1)";
-        return false;
-    }
     // MAYA_GLM_CHECK_ONLY=1 stops a glm-dsa load here, after the geometry and tensor-shape checks and before any
     // weight upload (a pack check without a GPU; the loader test uses it).
     if (!maya::glmenv::env_flag("MAYA_GLM_CHECK_ONLY", false)) return true;

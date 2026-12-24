@@ -7898,7 +7898,9 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
     // the next layer's router on THIS layer's FFN input: its experts, one layer early
     // (only with prefetch on: the prediction costs a router GEMV and a second top-k per layer; glm-dsa request knobs: GEN
     // prefetch_n= for this request, else MAYA_GLM_PREFETCH_N's F->max_pf)
-    const bool pred = glmknob::get(glmknob::PrefetchN, F->max_pf) > 0 && il + 1 < l1_ && F->L[(size_t) il + 1].moe;
+    // (glm-loop: after the loop's last layer comes its first one again, or the layer after it: no prediction there)
+    const bool wraps = g.looped() && il + 1 == g.loop_l1;
+    const bool pred = glmknob::get(glmknob::PrefetchN, F->max_pf) > 0 && il + 1 < l1_ && F->L[(size_t) il + 1].moe && !wraps;
     if (pred)
         j[nj++] = {F->L[(size_t) il + 1].router_w, nullptr, F->x, F->plog, nullptr, 1.0f,
                    F->L[(size_t) il + 1].router_type, g.n_embd, g.n_expert};

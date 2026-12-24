@@ -13,6 +13,7 @@
 #include "glm_fast_state.hpp"
 #include "glm_memory.hpp"
 #include "maya/core/glm_req_knobs.hpp"
+#include "maya/kernels/glmd_fast.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -104,7 +105,7 @@ bool Glm5Model::fast_layers_plain(int64_t p, bool hop_in, std::string& err) {
         // host work a replayed graph would skip
         if (host_off == nullptr && dflash_captures_here()) host_off = "the DFlash2 drafter's captures";
         uint64_t requests = 0;
-        for (int il = l0_; il < l1_; ++il) requests += F->L[(size_t) il].moe ? 1 : 0;
+        for (int il = l0_; il < l1_; ++il) requests += F->L[(size_t) il].moe ? (g.in_loop(il) ? 2 : 1) : 0;
         if (!glmdsa::graph_prepare(*F->dsa, lay_, l0_, l1_, p, F->cpu_plan, R, state_, host_off, requests, s, pg, err,
                                    seq_count()))
             return false;
@@ -112,22 +113,56 @@ bool Glm5Model::fast_layers_plain(int64_t p, bool hop_in, std::string& err) {
     }
     if (F->prof_on) F->mark("start");
     const auto body = [&]() -> bool {
-    for (int il = l0_; il < l1_; ++il) {
+    const float* add = nullptr;   // the previous FFN's output, not yet in R (null: R is closed)
+    // glm-loop: before a pass R is closed and kept; after it the pass's change is damped by its gate
+    const auto close = [&]() {
+        if (add == nullptr) return;
+        ablate(F->ffn, 1, s);
+        glmres::res_close(R, F->ffn, E, s);
+        add = nullptr;
+    };
+    const auto loop_end = [&](int pass) -> bool {
+        close();
+        glmd::LoopDamp d;
+        d.R = R;
+        d.x0 = F->dsa->loop_x0;
+        d.w = F->dsa->loop_w[pass - 1];
+        d.b = F->dsa->loop_b[pass - 1];
+        d.beta = F->dsa->loop_beta;
+        d.n = E;
+        if (!glmd::loop_damp(d, s)) {
+            err = "glm-loop: the damped update";
+            return false;
+        }
+        if (dumps) plain_dump(s, "loop_out-" + std::to_string(pass), R, E);
+        return true;
+    };
+    for (int il = l0_, pass = 0; il < l1_; ++il) {
+        if (g.in_loop(il) && il == g.loop_l0) {
+            close();
+            ++pass;
+            if (cudaMemcpyAsync(F->dsa->loop_x0, R, (size_t) E * 4, cudaMemcpyDeviceToDevice, s) != cudaSuccess) {
+                err = "glm-loop: the state entering a pass";
+                return false;
+            }
+        }
+        if (F->dsa) F->dsa->loop_pass = pass;
+        const std::string tag = pass == 2 ? "pass2-" : "";
         const auto& Ly = F->L[(size_t) il];
         if (Ly.recr) {
             err = "glm fast: layer " + std::to_string(il) + " is recurrent (KDA) - the plain residual path has none";
             return false;
         }
         // ---- the attention-side read (fused with the previous FFN's residual add)
-        if (il != l0_) ablate(F->ffn, 1, s);   // (--ablate: the previous FFN's write loses the direction)
-        glmres::res_read(R, il == l0_ ? nullptr : F->ffn, Ly.attn_norm, g.norm_eps, E, F->x, F->xq, s);
+        if (add != nullptr) ablate(F->ffn, 1, s);   // (--ablate: the previous FFN's write loses the direction)
+        glmres::res_read(R, add, Ly.attn_norm, g.norm_eps, E, F->x, F->xq, s);
         if (F->prof_on) F->mark("res_attn");
         // R now holds the layer's input (the previous FFN's add is in): the DFlash2 drafter's feature when it reads
         // this layer (GLM-5.3 744B's taps, dflash.target_layers)
         dflash_capture(il, R, 1, p, F->cap, F->cap_rows, s);
         if (dumps) {
-            if (il != l0_) plain_dump(s, "l_out-" + std::to_string(il - 1), R, E);
-            plain_dump(s, "attn_norm-" + std::to_string(il), F->x, E);
+            if (add != nullptr) plain_dump(s, "l_out-" + tag + std::to_string(il - 1), R, E);
+            plain_dump(s, "attn_norm-" + tag + std::to_string(il), F->x, E);
         }
         // the mixer: fast_dsa dispatches glm-dsa to fast_dsa_glm (src/core/glm_dsa_mixer.cu, B4.6), which reads
         // F->dsa->L[il] (glmdsa::GlmDsaLayerW), the glm-dsa arena and this layer's caches through lay_
@@ -138,7 +173,7 @@ bool Glm5Model::fast_layers_plain(int64_t p, bool hop_in, std::string& err) {
         glmres::res_read(R, F->mixer, Ly.ffn_norm, g.norm_eps, E, F->x, F->xq, s);
         if (F->prof_on) F->mark("res_ffn");
         if (dumps) {
-            const std::string Ls = std::to_string(il);
+            const std::string Ls = tag + std::to_string(il);
             plain_dump(s, "ffn_inp-" + Ls, R, E);
             plain_dump(s, "ffn_norm-" + Ls, F->x, E);
             plain_dump(s, "mixer-" + Ls, F->mixer, E);
@@ -160,10 +195,17 @@ bool Glm5Model::fast_layers_plain(int64_t p, bool hop_in, std::string& err) {
         } else {
             if (!fast_moe(il, pf_pending, err)) return false;
         }
-        if (dumps) plain_dump(s, "ffn_out-" + std::to_string(il), F->ffn, E);
+        if (dumps) plain_dump(s, "ffn_out-" + tag + std::to_string(il), F->ffn, E);
+        add = F->ffn;
+        if (pass > 0 && il + 1 == g.loop_l1) {
+            if (!loop_end(pass)) return false;
+            if (pass == 1) il = g.loop_l0 - 1;   // the second pass
+            else pass = 0;
+        }
     }
+    if (F->dsa) F->dsa->loop_pass = 0;
     // the part's last FFN output closes the residual (the hop and the head read R complete)
-    if (l1_ > l0_) {
+    if (add != nullptr) {
         ablate(F->ffn, 1, s);
         glmres::res_close(R, F->ffn, E, s);
         if (F->prof_on) F->mark("res_close");
@@ -200,6 +242,10 @@ bool Glm5Model::fast_window_layers_plain(int64_t p0, int T, std::string& err) {
     cudaStream_t s = F->cs;
     const int E = g.n_embd;
     float* R = W.R[0];
+    if (g.looped()) {
+        err = "glm-loop: verify windows are not served yet";
+        return false;
+    }
     if (!F->dsa || !glmdsa::win_rows_begin(*F->dsa, p0, T, kWinMax, s, err)) {
         if (err.empty()) err = "glm window: the glm-dsa mixer is not set up on this part";
         return false;

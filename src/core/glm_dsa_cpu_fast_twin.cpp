@@ -117,6 +117,7 @@ float lat_staged(const void* lat, int lat_q8, int kv_lora, int cell, int c) {
 
 void dsa_prep(const DsaPrep& a) {
     const int p = a.p_dev ? *a.p_dev : a.p;
+    const int64_t row = dsa_prep_row(p, a.row_ring, a.row_base);
     {   // q_a
         float ss = 0.0f;
         for (int e = 0; e < a.q_lora; ++e) ss += a.qr_raw[e] * a.qr_raw[e];
@@ -134,12 +135,12 @@ void dsa_prep(const DsaPrep& a) {
         std::vector<float> y(a.kv_lora);
         for (int c = 0; c < a.kv_lora; ++c) y[c] = a.kv_raw[c] * inv * a.kv_norm[c];
         if (a.lat_q8)
-            lat8_store(y.data(), (uint8_t*) a.lat + (size_t) lat8_rec_bytes(a.kv_lora) * p, a.kv_lora);
+            lat8_store(y.data(), (uint8_t*) a.lat + (size_t) lat8_rec_bytes(a.kv_lora) * row, a.kv_lora);
         else
-            for (int c = 0; c < a.kv_lora; ++c) ((uint16_t*) a.lat)[(size_t) a.kv_lora * p + c] = half_bits(y[c]);
+            for (int c = 0; c < a.kv_lora; ++c) ((uint16_t*) a.lat)[(size_t) a.kv_lora * row + c] = half_bits(y[c]);
         std::vector<float> kp(a.kv_raw + a.kv_lora, a.kv_raw + a.kv_lora + a.qk_rope);
         rope_row(kp.data(), a.qk_rope, p, a.inv_freq);
-        for (int j = 0; j < a.qk_rope; ++j) a.k_pe[(size_t) a.qk_rope * p + j] = half_bits(kp[j]);
+        for (int j = 0; j < a.qk_rope; ++j) a.k_pe[(size_t) a.qk_rope * row + j] = half_bits(kp[j]);
     }
     if (a.ik_raw) {   // index key: two-pass LayerNorm, then rope dims [0, idx_rope)
         const int K = a.idx_dim;

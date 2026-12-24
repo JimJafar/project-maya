@@ -5855,6 +5855,7 @@ bool Glm5Model::prefill(const std::vector<int32_t>& tokens, std::string& err, in
     if (tp_on() && !tp_p2p_on()) return false;   // host-AR TP: token path reads prompts; Volta P2P TP runs batched prefill
     if (prefill_tokens_dsa(tokens, next_token, err) || !err.empty()) return err.empty();   // glm-dsa B11.1: glm-dsa + NextN off the batched path (glm_dsa_mixer.cu)
     prefill_next_ = next_token;
+    if (g_.looped()) return false;   // glm-loop: the token path reads prompts (the batched path runs each layer once)
     if (fast_ == nullptr || tokens.empty()) return false;
     std::vector<Glm5Model*> ms = all_parts();
     for (Glm5Model* m : ms)   // (a tail lent to the vision encoder: the
