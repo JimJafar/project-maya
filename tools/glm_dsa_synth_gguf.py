@@ -578,7 +578,8 @@ def default_set(include_large: bool) -> list[tuple[str, str, str | None]]:
     out = [("glm-dsa-small", "SMALL", None), ("glm-dsa-long", "LONG", None),
            ("glm-dsa-tiers", "TIERS", None), ("glm-dsa-pack", "PACK", None),
            ("glm-dsa-pack-q4_0", "PACK", "Q4_0"), ("glm-dsa-pack-iq4_nl", "PACK", "IQ4_NL"),
-           ("glm-dsa-pack-f16", "PACK", "F16"), ("glm-dsa-pack9", "PACK9", None)]
+           ("glm-dsa-pack-f16", "PACK", "F16"), ("glm-dsa-pack9", "PACK9", None),
+           ("glm-dsa-loop", "LOOP", None)]
     if include_large:
         out += [("glm-dsa-big", "BIG", None), ("glm-dsa-wide", "WIDE", None)]
     return out
