@@ -70,6 +70,10 @@ bool glm_geometry_check(Glm5Geometry& g, const GlmFindTensor& find, int l0, int 
     if (!need("token_embd.weight", {E, V}) || !need("output_norm.weight", {E}) || !need("output.weight", {E, V}))
         return false;
 
+    if (g.looped())
+        for (const char* n : {"loop_gate_0", "loop_gate_1"})
+            if (!need(std::string(n) + ".weight", {E}) || !need(std::string(n) + ".bias", {1})) return false;
+
     const uint64_t H = (uint64_t) g.n_head, QL = (uint64_t) g.q_lora, KL = (uint64_t) g.kv_lora;
     const uint64_t QH = (uint64_t) g.qk_head(), NOPE = (uint64_t) g.qk_nope, VH = (uint64_t) g.v_head;
     const uint64_t IH = (uint64_t) g.idx_heads, IK = (uint64_t) g.idx_key;

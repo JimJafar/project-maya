@@ -139,6 +139,14 @@ int main() {
         count(run_case("LONG eps 0 vs llama.cpp, 2080 tokens, rows 2048..2079", lng, 2080, 2048,
                        data / "llama-long-2080-tail32.f32", true));
     }
+    // glm-loop (GLM-5.4): the looped layers' two passes, with the selection and the second pass's window both binding
+    const fs::path loop = glmfx::synth("LOOP", why);
+    if (loop.empty()) {
+        std::printf("  LOOP: SKIP - %s\n", why.c_str());
+        ++skip;
+    } else {
+        count(run_case("LOOP vs ref/glm_loop.py, 48 tokens", loop, 48, 0, data / "oracle-loop-48.f32", false));
+    }
     std::printf("glm_dsa_model_test: %d passed, %d failed, %d skipped\n", pass, fail, skip);
     if (fail > 0) return 1;
     return pass == 0 ? kSkip : 0;

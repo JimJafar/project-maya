@@ -6,3 +6,4 @@ ceccb09b9ba2cfffce9bc90b900d7076e63ffdc784424ebd0f8e345f72dfe6bb  glm-dsa-pack-q
 e7bf8450e2e07e42d39b03cb78924221b774266457498323b241443cde3e7d7d  glm-dsa-pack-iq4_nl.gguf
 27a0878d5102712efa69f383ef5104cf28392986ab7af5f0d20b4f4ac453c2aa  glm-dsa-pack-f16.gguf
 133f8b97412efb4d45c4bcc9158ef8e86a236025ad2ebcbcdead98261e0b48ff  glm-dsa-pack9.gguf
+1d3b0c4adb61cfbbc6c9880f726ed332bd71998de73a555d01767a9990ab1c5e  glm-dsa-loop.gguf

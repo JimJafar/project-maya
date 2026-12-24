@@ -54,6 +54,12 @@ template <class D> struct GlmArchExt {
     float idx_ln_eps = 0;         // the indexer key LayerNorm eps (glm-dsa; HF 1e-6, llama.cpp 0)
     GlmIdxKind idx_kind = GlmIdxKind::KPool;
     int64_t n_ctx_train = 0;      // context_length (selects llama.cpp's indexer-types back-compat rule)
+    // glm-loop (GLM-5.4): GLM-5.3's layers with [loop_l0, loop_l1) run twice; 0 / 0 on every other model
+    int loop_l0 = 0, loop_l1 = 0;
+    int loop_window = 0;          // positions of its own latents a second-pass layer attends (the current one included)
+
+    bool looped() const { return loop_l1 > loop_l0; }
+    bool in_loop(int il) const { return il >= loop_l0 && il < loop_l1; }
 
     /// One attention head's q/k width: nope + rope (Flash 256 + 0, glm-dsa 192 + 64).
     int qk_head() const { return d().qk_nope + qk_rope; }
@@ -74,6 +80,7 @@ template <class D> struct GlmArchExt {
     /// A layer split may start a part at layer il: inside the trunk, and on glm-dsa a full-indexer layer (the
     /// shared layers reuse the previous full layer's top-k, which the per-token hop does not carry).
     bool boundary_ok(int il) const {
+        if (looped() && il > loop_l0 && il < loop_l1) return false;   // the second pass goes back to loop_l0
         return il >= 1 && il < d().n_layers && (arch != GlmArch::GlmDsa || idx_full(il));
     }
     /// The trunk's MoE layers (Flash 42, glm-dsa 75); the NextN block is not counted.

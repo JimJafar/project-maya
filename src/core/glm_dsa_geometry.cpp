@@ -126,15 +126,18 @@ int glm_arch_route(const maya::GgufFile& g, Glm5Geometry& out, std::string& err)
         out.arch = GlmArch::Glm5Next;
         return 0;
     }
-    if (a->s == "glm-dsa") return from_gguf_glm_dsa(g, out, err) ? 1 : -1;
-    err = "glm geometry: architecture '" + a->s + "' is not served (this engine reads glm5-next and glm-dsa)";
+    if (a->s == "glm-dsa" || a->s == "glm-loop") return from_gguf_glm_dsa(g, out, err) ? 1 : -1;
+    err = "glm geometry: architecture '" + a->s + "' is not served (this engine reads glm5-next, glm-dsa and glm-loop)";
     return -1;
 }
 
 // ---------------------------------------------------------------- the glm-dsa reader
 
 bool from_gguf_glm_dsa(const maya::GgufFile& g, Glm5Geometry& out_ref, std::string& err) {
-    const std::string p = "glm-dsa.";
+    // glm-loop (GLM-5.4) carries the same keys under its own prefix, plus the loop's
+    const maya::MetaValue* arch = g.get("general.architecture");
+    const bool loop = arch != nullptr && arch->type == maya::MetaType::STRING && arch->s == "glm-loop";
+    const std::string p = loop ? "glm-loop." : "glm-dsa.";
     Glm5Geometry out;   // from the defaults, never from a previous read
     // the reader keeps a 64-item sample of each array (metadata()); glm-dsa reads per-layer arrays of 78/79 items
     // (attention.indexer.types and the like), so an array the sample truncated is read again whole (get_full)
@@ -303,6 +306,21 @@ bool from_gguf_glm_dsa(const maya::GgufFile& g, Glm5Geometry& out_ref, std::stri
         }
     if (!out.indexer_full[0]) return fail("layer 0 is a shared-indexer layer: there is no earlier top-k to reuse");
 
+    // glm-loop: layers [loop.start, loop.end) run twice; the second pass reuses the first one's selections
+    if (loop) {
+        int64_t l0 = 0, l1 = 0, n = 0, w = 0;
+        if (!req_i("loop.start", 1, l0) || !req_i("loop.end", 1, l1) || !req_i("loop.count", 1, n) ||
+            !req_i("attention.sliding_window", 1, w))
+            return false;
+        if (n != 2) return fail("loop.count " + std::to_string(n) + ": two passes are served");
+        if (l0 >= l1 || l1 > out.n_layers)
+            return fail("loop [" + std::to_string(l0) + ", " + std::to_string(l1) + ") is outside the trunk");
+        if (!out.indexer_full[(size_t) l0]) return fail("the loop starts at a shared-indexer layer");
+        out.loop_l0 = (int) l0;
+        out.loop_l1 = (int) l1;
+        out.loop_window = (int) w;
+    }
+
     // MoE: sigmoid routing with the exp_probs_b bias for selection only, normalized weights x scale
     out.n_expert = (int) n_expert;
     out.n_exp_used = (int) n_used;
@@ -348,7 +366,9 @@ bool glm_pack_geometry(const std::string& pack_dir, Glm5Geometry& out, std::stri
     try {
         const maya::GgufFile g(pack_dir + "/../" + names[0]);
         const maya::MetaValue* a = g.get("general.architecture");
-        if (a == nullptr || a->type != maya::MetaType::STRING || a->s != "glm-dsa") return true;
+        if (a == nullptr || a->type != maya::MetaType::STRING ||
+            (a->s != "glm-dsa" && a->s != "glm-loop"))
+            return true;
         Glm5Geometry geo;
         if (!Glm5Geometry::from_gguf(g, geo, err)) return false;
         out = geo;
@@ -404,6 +424,11 @@ bool glm_forward_available(const Glm5Geometry& g, std::string& err) {
     // glm-dsa B4.6 integration: both glm-dsa forwards exist - the F32 reference (MAYA_GLM_SLOW, B3.5,
     // src/core/glm_dsa_ref.cu) and the fast decode path (fast_layers_plain + the glm-dsa mixer, src/core/glm_dsa_mixer.cu).
     // A geometry the decode kernels cannot serve is refused by glmdsa::mixer_setup with the reason.
+    // glm-loop runs on the reference path only so far: the fast path would run the looped layers once.
+    if (g.looped() && std::getenv("MAYA_GLM_SLOW") == nullptr) {
+        err = "glm-loop: only the reference path runs this model so far (MAYA_GLM_SLOW=1)";
+        return false;
+    }
     // MAYA_GLM_CHECK_ONLY=1 stops a glm-dsa load here, after the geometry and tensor-shape checks and before any
     // weight upload (a pack check without a GPU; the loader test uses it).
     if (!maya::glmenv::env_flag("MAYA_GLM_CHECK_ONLY", false)) return true;

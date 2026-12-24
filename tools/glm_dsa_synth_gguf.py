@@ -145,6 +145,9 @@ PRESETS: dict[str, dict] = {
         # 3 MoE layers + MTP (the MTP block repeats the first class)
         expert_classes=[("IQ1_M", "IQ2_XXS"), ("IQ1_S", "IQ1_M"), ("IQ1_M", "IQ1_M")]),
 }
+# glm-loop (GLM-5.4): SMALL's layers with a looped region [6, 14) that starts at a full-indexer layer, no NextN block
+PRESETS["LOOP"] = dict(PRESETS["SMALL"], arch="glm-loop", n_layer=18, nextn=0, idx_on_shared=False, loop=(6, 14),
+                       loop_window=4, idx_k_gain=1.0)
 LARGE_PRESETS = ("BIG", "WIDE")
 KB_TYPES = ("Q8_0", "Q4_0", "Q5_0", "Q4_1", "Q5_1", "IQ4_NL", "F16", "BF16", "F32")
 
@@ -301,6 +304,7 @@ class Builder:
             raise ValueError(f"unknown preset {preset}; known: {', '.join(PRESETS)}")
         self.preset = preset
         self.p = dict(PRESETS[preset])
+        self.arch = self.p.get("arch", ARCH)
         self.types = dict(self.p["types"])
         if kb_type:
             if kb_type not in KB_TYPES:
@@ -344,10 +348,10 @@ class Builder:
     def metadata(self) -> list[tuple[str, str, object]]:
         """(key, kind, value) in write order; kind in u32/f32/bool/str/arr_u32/arr_bool/arr_str/arr_i32."""
         p = self.p
-        a = ARCH
+        a = self.arch
         nb = self.n_block
         md: list[tuple[str, str, object]] = [
-            ("general.name", "str", f"glm-dsa-synth-{self.preset.lower()}"),
+            ("general.name", "str", f"{a}-synth-{self.preset.lower()}"),
             (f"{a}.block_count", "u32", nb),
             (f"{a}.context_length", "u32", p["ctx"]),
             (f"{a}.embedding_length", "u32", p["n_embd"]),
@@ -393,6 +397,9 @@ class Builder:
         ]
         if p["write_types"]:
             md += [(f"{a}.attention.indexer.types", "arr_bool", list(self.idx_full))]
+        if p.get("loop"):
+            md += [(f"{a}.loop.start", "u32", p["loop"][0]), (f"{a}.loop.end", "u32", p["loop"][1]),
+                   (f"{a}.loop.count", "u32", 2), (f"{a}.attention.sliding_window", "u32", p["loop_window"])]
         # a parseable byte-level BPE vocabulary so upstream llama.cpp can load the file (the
         # oracle runs on ids): the 256 GPT-2 byte symbols, one merge, then filler tokens
         toks = byte_symbols() + ["\u0120t"]
@@ -415,6 +422,10 @@ class Builder:
             self.vec("output_norm.weight", E),
             self.mat("output.weight", (E, V), "output", gain=3.0),
         ]
+        if p.get("loop"):
+            for k in range(2):
+                out += [self.mat(f"loop_gate_{k}.weight", (E, 1), "loop_gate", 1.0),
+                        self.vec(f"loop_gate_{k}.bias", 1, base=0.0, spread=0.5)]
         moe_layers = [il for il in range(self.n_block) if il >= p["dense_lead"]]
         classes = p.get("expert_classes")
         for il in range(self.n_block):
@@ -484,7 +495,7 @@ def write(path: str | pathlib.Path, preset: str, seed: int = DEFAULT_SEED, kb_ty
     b = Builder(preset, seed, kb_type)
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    w = g.GGUFWriter(path, ARCH, split_max_size=split_max_size)
+    w = g.GGUFWriter(path, b.arch, split_max_size=split_max_size)
     VT = g.GGUFValueType
     for key, kind, val in b.metadata():
         if kind == "u32":
@@ -558,7 +569,7 @@ def check(paths, preset: str) -> None:
             x = g.tensor(n)
             if not np.isfinite(x).all():
                 raise AssertionError(f"{n}: non-finite values")
-        if g.metadata.get("general.architecture") != ARCH:
+        if g.metadata.get("general.architecture") != b.arch:
             raise AssertionError("general.architecture")
 
 

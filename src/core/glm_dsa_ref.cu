@@ -24,6 +24,13 @@
 //   R     += ffn
 // and on the last part: logits = W_out (rms(R) * output_norm).
 //
+// glm-loop (GLM-5.4) runs layers [loop_l0, loop_l1) twice with the same weights (ref/glm_loop.py):
+//   pass 1  as above; x1 = x0 + sigmoid(gate_0 . rms(x0) + b_0) (h1 - x0), one factor per token
+//   pass 2  on x1, no indexer: one softmax over pass 1's latents at pass 1's selection and pass 2's own latents in
+//           the last loop_window positions; x2 = x1 + sigmoid(gate_1 . rms(x1) + b_1) (h2 - x1)
+// Pass 2's latents are rows max_ctx .. 2 max_ctx - 1 of the layer's cache, so its attention is the same kernel over
+// a longer cell list.
+//
 // WEIGHTS STAY AS THE LOADER KEPT THEM.  Materialized F32 weights cannot fit the 744B model (BUILD-PLAN section 2.2
 // slow-path table), so every projection reads its tensor in its stored form (F32 rows, the pack's BF16 rows in w16_,
 // native GGUF blocks in ws_map_) and dequantizes it into one of two F32 scratch tiles, in row chunks for the big
@@ -108,9 +115,16 @@ __global__ void silu_mul_kernel(const float* __restrict__ g, const float* __rest
     if (i < n) h[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
 }
 
-__global__ void iota_kernel(int* __restrict__ c, int n) {
+__global__ void iota_kernel(int* __restrict__ c, int n, int first) {
     const int i = blockIdx.x * kThreads + threadIdx.x;
-    if (i < n) c[i] = i;
+    if (i < n) c[i] = first + i;
+}
+
+// glm-loop's damped residual update: y = x0 + sigmoid(g) (y - x0)
+__global__ void damp_kernel(float* __restrict__ y, const float* __restrict__ x0, const float* __restrict__ g, int n) {
+    const int i = blockIdx.x * kThreads + threadIdx.x;
+    const float b = 1.0f / (1.0f + expf(-g[0]));
+    if (i < n) y[i] = x0[i] + b * (y[i] - x0[i]);
 }
 
 __global__ void bf16_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
@@ -173,6 +187,10 @@ struct DsaRef {
     float *attn = nullptr, *mix = nullptr, *gate = nullptr, *up = nullptr, *h = nullptr, *ffn = nullptr;
     float *sh = nullptr, *head = nullptr, *router = nullptr, *dn = nullptr;
     int* sel = nullptr;
+    // glm-loop: the state that enters a pass, a unit norm weight, a gate's scalar, and per full loop layer the cell
+    // list of the second pass (pass 1's selection, then the window)
+    float *x0 = nullptr, *ones = nullptr, *damp = nullptr;
+    int* sel2 = nullptr;
     int64_t sel_n = -1;   // cells of the last full layer's selection for this token (-1: none yet in this part)
     // the F32 caches: per absolute layer, the [c_kv | k_pe] rows and the index keys (full layers)
     std::vector<float*> kv, ik;
@@ -351,6 +369,18 @@ bool Glm5Model::dsa_ref_setup(std::string& err) {
         return false;
     }
 
+    if (g.looped()) {
+        if ((l0_ < g.loop_l1 && l1_ > g.loop_l0) && (l0_ > g.loop_l0 || l1_ < g.loop_l1)) {
+            err = "glm-loop ref: the looped layers [" + std::to_string(g.loop_l0) + ", " + std::to_string(g.loop_l1) +
+                  ") must be on one GPU";
+            return false;
+        }
+        if (g.idx_top_k + g.loop_window > glmd::kRefMaxSel || max_ctx_ > INT32_MAX / 2) {
+            err = "glm-loop ref: top_k + window or the context is outside the reference forward";
+            return false;
+        }
+    }
+
     // the weight lookup (the same one step_layers_dsa uses)
     const auto wref = [&](const std::string& name) -> WRef {
         const auto b = w16_.find(name);
@@ -370,7 +400,9 @@ bool Glm5Model::dsa_ref_setup(std::string& err) {
     for (int il = l0_; il < l1_; ++il) {
         const bool full = g.idx_full(il);
         glmd::KvCarve c;
-        if (glmd::kv_carve(dsa_lat_[(size_t) il], dsa_ik_[(size_t) il], dsa_ig_[(size_t) il], dsa_pool_[(size_t) il],
+        // (a looped layer's second pass keeps its own latents: rows max_ctx .. 2 max_ctx - 1)
+        if (!g.in_loop(il) &&
+            glmd::kv_carve(dsa_lat_[(size_t) il], dsa_ik_[(size_t) il], dsa_ig_[(size_t) il], dsa_pool_[(size_t) il],
                            (int64_t) g.kv_lora * max_ctx_, ik_ring_, max_ctx_ / g.idx_kpool, g.idx_key, kvr, max_ctx_,
                            full, c)) {
             R.kv[(size_t) il] = state_ + c.kv;
@@ -378,17 +410,18 @@ bool Glm5Model::dsa_ref_setup(std::string& err) {
         } else {
             own.push_back(il);
         }
-        R.kv_bytes += (uint64_t) max_ctx_ * 4 * (uint64_t) (kvr + (full ? g.idx_key : 0));
+        R.kv_bytes += (uint64_t) max_ctx_ * 4 * (uint64_t) (kvr * (g.in_loop(il) ? 2 : 1) + (full ? g.idx_key : 0));
     }
     if (!own.empty()) {
         R.kv_in_state = false;
         uint64_t floats = 0;
-        for (int il : own) floats += (uint64_t) max_ctx_ * (uint64_t) (kvr + (g.idx_full(il) ? g.idx_key : 0));
+        for (int il : own)
+            floats += (uint64_t) max_ctx_ * (uint64_t) (kvr * (g.in_loop(il) ? 2 : 1) + (g.idx_full(il) ? g.idx_key : 0));
         if (!cuda_ok(cudaMalloc(&R.own_cache, floats * 4), "own KV cache", err)) return false;
         uint64_t at = 0;
         for (int il : own) {
             R.kv[(size_t) il] = R.own_cache + at;
-            at += (uint64_t) max_ctx_ * kvr;
+            at += (uint64_t) max_ctx_ * kvr * (g.in_loop(il) ? 2 : 1);
             if (g.idx_full(il)) {
                 R.ik[(size_t) il] = R.own_cache + at;
                 at += (uint64_t) max_ctx_ * g.idx_key;
@@ -420,7 +453,8 @@ bool Glm5Model::dsa_ref_setup(std::string& err) {
             {&R.x, E}, {&R.qr, g.q_lora}, {&R.q, H * g.qk_head()}, {&R.Q, H * kvr},
             {&R.iq, (int64_t) g.idx_heads * g.idx_key}, {&R.iw, g.idx_heads}, {&R.score, max_ctx_},
             {&R.attn, H * g.v_head}, {&R.mix, E}, {&R.gate, ff}, {&R.up, ff}, {&R.h, ff}, {&R.ffn, E}, {&R.sh, E},
-            {&R.head, E}, {&R.router, g.n_expert}, {&R.dn, E}};
+            {&R.head, E}, {&R.router, g.n_expert}, {&R.dn, E},
+            {&R.x0, g.looped() ? E : 0}, {&R.ones, g.looped() ? E : 0}, {&R.damp, g.looped() ? 1 : 0}};
         std::vector<int64_t> at;
         for (auto& t : take) {
             at.push_back(s);
@@ -428,10 +462,18 @@ bool Glm5Model::dsa_ref_setup(std::string& err) {
         }
         const int64_t sel_at = s;
         s += ((int64_t) std::max<int64_t>(g.idx_top_k, 1) + 63) & ~(int64_t) 63;
+        const int64_t sel2_at = s;
+        if (g.looped()) s += (int64_t) (g.loop_l1 - g.loop_l0) * (g.idx_top_k + g.loop_window);
         R.scratch_bytes = (size_t) s * 4;
         if (!cuda_ok(cudaMalloc(&R.scratch, R.scratch_bytes), "scratch", err)) return false;
         for (size_t i = 0; i < take.size(); ++i) *take[i].first = R.scratch + at[i];
         R.sel = (int*) (R.scratch + sel_at);
+        R.sel2 = (int*) (R.scratch + sel2_at);
+        if (g.looped()) {
+            const std::vector<float> one((size_t) E, 1.0f);
+            if (!cuda_ok(cudaMemcpy(R.ones, one.data(), (size_t) E * 4, cudaMemcpyHostToDevice), "unit norm", err))
+                return false;
+        }
     }
 
     // 4. the tensors this part reads, their shapes, and the dequant tile they need
@@ -475,6 +517,11 @@ bool Glm5Model::dsa_ref_setup(std::string& err) {
             smalls.push_back({P + "exp_probs_b.bias", g.n_expert});
         }
     }
+    if (g.looped() && g.loop_l0 >= l0_ && g.loop_l1 <= l1_)
+        for (const char* n : {"loop_gate_0", "loop_gate_1"}) {
+            needs.push_back({std::string(n) + ".weight", 1, E, false});
+            smalls.push_back({std::string(n) + ".bias", 1});
+        }
     if (l1_ == g.n_layers) {
         needs.push_back({"output.weight", g.n_vocab, E, false});
         smalls.push_back({"output_norm.weight", E});
@@ -605,10 +652,17 @@ bool Glm5Model::step_layers_dsa(int64_t p, std::string& err) {
     float* const A = sc_;
     R.sel_n = -1;
 
-    for (int il = l0_; il < l1_; ++il) {
+    int full_il = -1;   // the layer whose selection is current
+    // glm-loop: the second pass's cell list of full layer il, and the window's cells at p
+    const int SEL2 = g.idx_top_k + g.loop_window;
+    const int n_win = (int) std::min<int64_t>(g.loop_window, n_kv);
+    const auto sel2_of = [&](int il) { return R.sel2 + (int64_t) (il - g.loop_l0) * SEL2; };
+
+    // one layer; pass 0: outside the loop, 1 / 2: the loop's passes
+    const auto layer = [&](int il, int pass) -> bool {
         const std::string L = std::to_string(il);
         const std::string P = "blk." + L + ".";
-        const auto N = [&](const char* s) { return std::string(s) + "-" + L; };
+        const auto N = [&](const char* s) { return std::string(s) + (pass == 2 ? "_pass2-" : "-") + L; };
 
         // ---- attention
         rms(Rs, vec(P + "attn_norm.weight"), R.x, E);
@@ -617,7 +671,10 @@ bool Glm5Model::step_layers_dsa(int64_t p, std::string& err) {
         rms(R.qr, vec(P + "attn_q_a_norm.weight"), R.qr, QL);
         cb_dev(N("qr"), R.qr, QL);
 
-        if (g.idx_full(il)) {
+        if (g.idx_full(il)) full_il = il;
+        if (pass == 2) {
+            // pass 1's selection for this layer (its own, or the full layer's it shared)
+        } else if (g.idx_full(il)) {
             // the lightning indexer: this position's key into the cache, then the selection
             float* ik_p = R.ik[(size_t) il] + (int64_t) IK * p;
             const float* w_ik = whole(P + "indexer.attn_k.weight", IK, E);
@@ -634,7 +691,7 @@ bool Glm5Model::step_layers_dsa(int64_t p, std::string& err) {
             cb_dev(N("indexer_k"), ik_p, IK);
             cb_dev(N("indexer_weights"), R.iw, IH);
             if (glmd::attend_dense(n_kv, g.idx_top_k)) {
-                iota_kernel<<<grid_for(n_kv), kThreads>>>(R.sel, (int) n_kv);
+                iota_kernel<<<grid_for(n_kv), kThreads>>>(R.sel, (int) n_kv, 0);
                 R.sel_n = n_kv;
             } else {
                 glmd::ref_indexer_score(R.iq, R.ik[(size_t) il], R.iw, IH, IK, 1, (int) n_kv, R.d_pos, R.score,
@@ -643,17 +700,26 @@ bool Glm5Model::step_layers_dsa(int64_t p, std::string& err) {
                 glmd::ref_topk(R.score, (int) n_kv, 1, g.idx_top_k, R.sel, nullptr);
                 R.sel_n = g.idx_top_k;
             }
+            if (pass == 1) {
+                int* s2 = sel2_of(il);
+                if (!cuda_ok(cudaMemcpyAsync(s2, R.sel, (size_t) R.sel_n * 4, cudaMemcpyDeviceToDevice, 0),
+                             "loop selection", err))
+                    return false;
+                iota_kernel<<<grid_for(n_win), kThreads>>>(s2 + R.sel_n, n_win, (int) (max_ctx_ + n_kv - n_win));
+            }
         } else if (R.sel_n < 0) {
             err = "glm-dsa ref: shared-indexer layer " + L + " has no full layer before it in this part [" +
                   std::to_string(l0_) + ", " + std::to_string(l1_) + ")";
             return false;
         }
-        cb_dev(N("top_k"), R.sel, R.sel_n, g.idx_top_k);
+        const int* cells = pass == 2 ? sel2_of(full_il) : R.sel;
+        const int n_cells = (int) R.sel_n + (pass == 2 ? n_win : 0);
+        cb_dev(N("top_k"), cells, n_cells, pass == 2 ? SEL2 : g.idx_top_k);
 
         if (!mv(P + "attn_q_b.weight", R.qr, R.q, QL, (int64_t) H * QH)) return false;
         cb_dev(N("q"), R.q, (int64_t) H * QH);
         glmd::ref_rope_norm(R.q, QH, H, 1, NOPE, ROPE, R.d_pos, R.inv_q, nullptr);
-        float* kv_p = R.kv[(size_t) il] + (int64_t) KVR * p;
+        float* kv_p = R.kv[(size_t) il] + (int64_t) KVR * (pass == 2 ? max_ctx_ + p : p);
         if (!mv(P + "attn_kv_a_mqa.weight", R.x, kv_p, E, KVR)) return false;
         cb_dev(N("kv_cmpr_pe"), kv_p, KVR);
         glmd::ref_rope_norm(kv_p, KVR, 1, 1, KL, ROPE, R.d_pos, R.inv_q, nullptr);
@@ -665,7 +731,7 @@ bool Glm5Model::step_layers_dsa(int64_t p, std::string& err) {
         cb_dev(N("Qcur"), R.Q, (int64_t) H * KVR);
         const float* wv_b = whole(P + "attn_v_b.weight", (int64_t) VH * H, KL);
         if (wv_b == nullptr) return false;
-        glmd::ref_mla_attention(R.Q, R.kv[(size_t) il], R.sel, wv_b, H, KL, ROPE, VH, 1, (int) R.sel_n, R.kq_scale,
+        glmd::ref_mla_attention(R.Q, R.kv[(size_t) il], cells, wv_b, H, KL, ROPE, VH, 1, n_cells, R.kq_scale,
                                 R.attn, nullptr);
         cb_dev(N("kqv_out"), R.attn, (int64_t) H * VH);
         if (!mv(P + "attn_output.weight", R.attn, R.mix, (int64_t) H * VH, E)) return false;
@@ -736,7 +802,27 @@ bool Glm5Model::step_layers_dsa(int64_t p, std::string& err) {
         ablate(R.ffn, 1, nullptr);
         add(Rs, R.ffn, E);
         cb_dev(N("l_out"), Rs, E);
-        if (!cuda_ok(cudaGetLastError(), ("layer " + L).c_str(), err)) return false;
+        return cuda_ok(cudaGetLastError(), ("layer " + L).c_str(), err);
+    };
+
+    for (int il = l0_; il < l1_; ++il) {
+        if (!g.in_loop(il)) {
+            if (!layer(il, 0)) return false;
+            continue;
+        }
+        for (int pass = 1; pass <= 2; ++pass) {
+            const std::string G = "loop_gate_" + std::to_string(pass - 1);
+            if (!cuda_ok(cudaMemcpyAsync(R.x0, Rs, (size_t) E * 4, cudaMemcpyDeviceToDevice, 0), "loop state", err))
+                return false;
+            rms(R.x0, R.ones, R.head, E);
+            if (!mv(G + ".weight", R.head, R.damp, E, 1)) return false;
+            add(R.damp, vec(G + ".bias"), 1);
+            for (int k = g.loop_l0; k < g.loop_l1; ++k)
+                if (!layer(k, pass)) return false;
+            damp_kernel<<<grid_for(E), kThreads>>>(Rs, R.x0, R.damp, E);
+            cb_dev("loop_out-" + std::to_string(pass), Rs, E);
+        }
+        il = g.loop_l1 - 1;
     }
 
     if (l1_ == g.n_layers) {

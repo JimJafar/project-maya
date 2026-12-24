@@ -19,10 +19,14 @@ The value read is the sum over both banks.
 `LoopOptions` names the readings the diagram leaves open, so that each can be checked against a second
 implementation's logits (tools/test_glm_loop_oracle.py).
 
-Weights come from a Hugging Face state dict (name -> array), so a tiny random model can be compared directly.
+Weights come from a Hugging Face state dict (name -> array), so a tiny random model can be compared directly, or
+from a glm-loop GGUF (GlmLoop.from_gguf), which the engine's tests use:
+
+    python ref/glm_loop.py MODEL.gguf --tokens 1,2,3 --logits-out F.f32       (float32, one row per token)
 """
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import math
 import pathlib
@@ -32,6 +36,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
+from glm_dsa_load import GgufAny  # noqa: E402
 from glm_dsa import F64, GlmDsa, GlmDsaConfig, Options, join_heads, rms_norm, sigmoid, split_heads  # noqa: E402
 
 _NAMES = {
@@ -79,19 +84,12 @@ def config_from_hf(t: dict) -> GlmDsaConfig:
 
 class GlmLoop(GlmDsa):
     def __init__(self, text_config: dict, state: dict, opts: Options | None = None, loop: LoopOptions | None = None):
-        self.cfg = config_from_hf(text_config)
-        self.opts, self.loop = opts or Options(), loop or LoopOptions()
-        self.prelude, self.n_loop = text_config["loop_prelude_layers"], text_config["loop_layers"]
-        self.swa = text_config["loop_swa_window"]
-        if text_config["loop_cycles"] != 2:
-            raise NotImplementedError("only two loop cycles are described for glm-loop")
-        if self.prelude + self.n_loop + text_config["loop_coda_layers"] != self.cfg.n_layer:
+        t = text_config
+        if t["loop_prelude_layers"] + t["loop_layers"] + t["loop_coda_layers"] != t["num_hidden_layers"]:
             raise ValueError("prelude + loop + coda layers != num_hidden_layers")
-        if not self.cfg.is_full(self.prelude):
-            raise ValueError("the first loop layer must own an indexer")
-        self.cache_on, self._cache, self.dumps = True, {}, {}
-        self.collect, self._had = False, None
-        self._pass, self._bank = 0, {}
+        self.g = None
+        self._setup(config_from_hf(t), t["loop_prelude_layers"], t["loop_layers"], t["loop_cycles"],
+                    t["loop_swa_window"], opts, loop)
         self.state = {}
         for k, v in state.items():
             for p in ("model.language_model.", "language_model.", "model."):
@@ -100,15 +98,45 @@ class GlmLoop(GlmDsa):
                     break
             self.state[k] = np.asarray(v, dtype=F64)
 
+    def _setup(self, cfg, start: int, n_loop: int, cycles: int, window: int, opts, loop) -> None:
+        self.cfg, self.prelude, self.n_loop, self.swa = cfg, start, n_loop, window
+        self.opts, self.loop = opts or Options(), loop or LoopOptions()
+        if cycles != 2:
+            raise NotImplementedError("only two loop cycles are described for glm-loop")
+        if not cfg.is_full(start):
+            raise ValueError("the first loop layer must own an indexer")
+        self.cache_on, self._cache, self.dumps = True, {}, {}
+        self.collect, self._had = False, None
+        self._pass, self._bank = 0, {}
+
+    @classmethod
+    def from_gguf(cls, path, opts: Options | None = None, loop: LoopOptions | None = None) -> "GlmLoop":
+        m = object.__new__(cls)
+        m.g = GgufAny(path)
+        md = m.g.metadata
+        if md.get("general.architecture") != "glm-loop":
+            raise ValueError(f"general.architecture is {md.get('general.architecture')!r}, expected 'glm-loop'")
+        u = {k[len("glm-loop."):]: v for k, v in md.items() if k.startswith("glm-loop.")}
+        cfg = GlmDsaConfig({**{k: v for k, v in md.items() if not k.startswith("glm-loop.")},
+                            **{"glm-dsa." + k: v for k, v in u.items()}, "general.architecture": "glm-dsa"})
+        m._setup(cfg, int(u["loop.start"]), int(u["loop.end"]) - int(u["loop.start"]), int(u["loop.count"]),
+                 int(u["attention.sliding_window"]), opts, loop)
+        return m
+
     def close(self) -> None:
-        pass
+        if self.g is not None:
+            self.g.close()
 
     # ---- weights, under glm_dsa's names
     def W(self, name: str) -> np.ndarray:
+        if self.g is not None:
+            return super().W(name)
         return self.state[{"token_embd.weight": "embed_tokens.weight", "output_norm.weight": "norm.weight",
                            "output.weight": "lm_head.weight"}.get(name, name)]
 
     def L(self, il: int, base: str, suffix: str = "weight") -> np.ndarray:
+        if self.g is not None:
+            return super().L(il, base, suffix)
         c, p = self.cfg, f"layers.{il}."
         if base == "exp_probs_b":
             return self.state[p + "mlp.gate.e_score_correction_bias"]
@@ -118,9 +146,13 @@ class GlmLoop(GlmDsa):
         return self.state[f"{p}{_NAMES[base]}.{suffix}"]
 
     def has(self, il: int, base: str, suffix: str = "weight") -> bool:
+        if self.g is not None:
+            return super().has(il, base, suffix)
         return f"layers.{il}.{_NAMES.get(base, base)}.{suffix}" in self.state
 
     def expert(self, il: int, base: str, e: int) -> np.ndarray:
+        if self.g is not None:
+            return super().expert(il, base, e)
         part = {"ffn_gate_exps": "gate_proj", "ffn_up_exps": "up_proj", "ffn_down_exps": "down_proj"}[base]
         return self.state[f"layers.{il}.mlp.experts.{e}.{part}.weight"]
 
@@ -175,8 +207,11 @@ class GlmLoop(GlmDsa):
         if kind != "none":
             w = self.W("output_norm.weight") if kind == "output" else np.ones(x.shape[0])
             x = rms_norm(x, w, self.cfg.rms_eps)
-        name = f"loop_region_gate_1_{cycle - 1}"
-        return sigmoid(self.state[name + ".weight"] @ x + self.state[name + ".bias"][:, None])
+        if self.g is not None:
+            w, b = (self.W(f"loop_gate_{cycle - 1}.{s}") for s in ("weight", "bias"))
+        else:
+            w, b = (self.state[f"loop_region_gate_1_{cycle - 1}.{s}"] for s in ("weight", "bias"))
+        return sigmoid(w.reshape(1, -1) @ x + b.reshape(1, 1))
 
     def forward(self, tokens, pos0: int = 0) -> np.ndarray:
         c, a = self.cfg, self.prelude
@@ -194,3 +229,20 @@ class GlmLoop(GlmDsa):
         x = self.run_layers(x, b, c.n_layer, pos)
         self.h_nextn = rms_norm(x, self.W("output_norm.weight"), c.rms_eps)
         return self.W("output.weight") @ self.h_nextn
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="glm-loop reference logits")
+    ap.add_argument("model")
+    ap.add_argument("--tokens", required=True, help="comma-separated ids")
+    ap.add_argument("--logits-out", required=True)
+    a = ap.parse_args()
+    m = GlmLoop.from_gguf(a.model)
+    logits = m.forward([int(t) for t in a.tokens.split(",")])
+    logits.T.astype("<f4").tofile(a.logits_out)
+    m.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
